@@ -29,7 +29,17 @@ function resolveTrackUrl(query) {
     console.log(`[YT-DLP] Resolving query: "${query}"`);
     execFile(
       "yt-dlp",
-      ["-f", "bestaudio", "--no-playlist", "-g", `ytsearch1:${query}`],
+      [
+        "--js-runtimes",
+        "node",
+        "--cookies",
+        "cookies.txt",
+        "-f",
+        "bestaudio",
+        "--no-playlist",
+        "-g",
+        `ytsearch1:${query}`
+      ],
       { timeout: 30000 },
       (err, stdout, stderr) => {
         if (stderr) {
