@@ -4,7 +4,7 @@ const { WebSocketServer } = require("ws");
 const ffmpegPath = require("ffmpeg-static");
 
 const MP3_URL =
-  "https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/song.mp3";
+  "https://raw.githubusercontent.com/Himnishsop/esp32-panel/main/Swah.mp3";
 
 const server = http.createServer((req, res) => {
   res.writeHead(200);
