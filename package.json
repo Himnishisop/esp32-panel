@@ -5,8 +5,7 @@
   "scripts": {
     "start": "node server.js"
   },
-  "dependencies": {
+"dependencies": {
     "ffmpeg-static": "^5.2.0",
     "ws": "^8.18.0"
   }
-}
