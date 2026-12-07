@@ -177,6 +177,12 @@ async function streamGithubMp3ToWs(ws, mp3Url = MP3_URL) {
 wss.on("connection", (ws) => {
   console.log("ESP32 connected");
 
+  const pingTimer = setInterval(() => {
+    if (ws.readyState === ws.OPEN) {
+      ws.ping();
+    }
+  }, 20000);
+
   ws.on("message", (rawMsg) => {
     try {
       const msg = JSON.parse(rawMsg.toString());
@@ -186,6 +192,10 @@ wss.on("connection", (ws) => {
     } catch (_) {
       // Ignore non-JSON messages
     }
+  });
+
+  ws.on("close", () => {
+    clearInterval(pingTimer);
   });
 });
 
