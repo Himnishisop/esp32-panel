@@ -1,12 +1,12 @@
 {
-  "name": "bombeat-pcm-test-server",
+  "name": "esp32-mp3-ws",
   "version": "1.0.0",
-  "description": "Streams raw 16kHz 16-bit mono PCM sound effect over WebSocket",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
   "dependencies": {
+    "ffmpeg-static": "^5.2.0",
     "ws": "^8.18.0"
   }
 }
