@@ -55,6 +55,8 @@ async function streamGithubMp3ToWs(ws, mp3Url = MP3_URL) {
     return;
   }
 
+  // Output 16 kHz, mono, signed 16-bit little-endian PCM
+  // 16000 samples/sec * 2 bytes = 32000 bytes/sec -> 2048 bytes = 64 ms of audio
   const ff = spawn(
     ffmpegPath,
     [
@@ -62,6 +64,8 @@ async function streamGithubMp3ToWs(ws, mp3Url = MP3_URL) {
       "warning",
       "-i",
       "pipe:0",
+      "-af",
+      "highpass=f=80,lowpass=f=7200",
       "-f",
       "s16le",
       "-ac",
@@ -73,14 +77,15 @@ async function streamGithubMp3ToWs(ws, mp3Url = MP3_URL) {
     { stdio: ["pipe", "pipe", "pipe"] }
   );
 
-  // 1024 bytes = 512 samples = ~32 ms of audio at 16 kHz mono 16-bit
-  const CHUNK_SIZE = 1024;
+  const CHUNK_SIZE = 2048;
+  const BYTES_PER_SEC = 32000;
   let pending = Buffer.alloc(0);
   let stderrText = "";
   let totalBytesSent = 0;
   let ffExited = false;
   let ffExitCode = 0;
   let timer = null;
+  const streamStartMs = Date.now();
 
   ff.stdin.on("error", (err) => {
     console.error("ffmpeg stdin error:", err.message);
@@ -139,13 +144,22 @@ async function streamGithubMp3ToWs(ws, mp3Url = MP3_URL) {
     }
   }, 30);
 
+  // Clock-locked pacing: never send faster than real-time audio consumption + small 160ms prebuffer
   function pumpNextChunk() {
     if (ws.readyState !== ws.OPEN) {
       ff.kill("SIGKILL");
       return;
     }
 
-    if (pending.length >= CHUNK_SIZE) {
+    const elapsedSec = (Date.now() - streamStartMs) / 1000;
+    const allowedBytes = Math.floor((elapsedSec + 0.16) * BYTES_PER_SEC);
+
+    if (pending.length >= CHUNK_SIZE && totalBytesSent < allowedBytes) {
+      if (ws.bufferedAmount > 65536) {
+        timer = setTimeout(pumpNextChunk, 20);
+        return;
+      }
+
       const chunk = pending.subarray(0, CHUNK_SIZE);
       pending = pending.subarray(CHUNK_SIZE);
 
@@ -156,10 +170,10 @@ async function streamGithubMp3ToWs(ws, mp3Url = MP3_URL) {
         }
         totalBytesSent += chunk.length;
         if (ws.readyState === ws.OPEN) {
-          timer = setTimeout(pumpNextChunk, 28);
+          timer = setTimeout(pumpNextChunk, 20);
         }
       });
-    } else if (!ffExited) {
+    } else if (!ffExited || pending.length > 0) {
       timer = setTimeout(pumpNextChunk, 15);
     }
   }
