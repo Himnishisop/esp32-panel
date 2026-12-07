@@ -19,10 +19,28 @@ function sendJson(ws, obj) {
   }
 }
 
-function streamGithubMp3ToWs(ws, mp3Url = MP3_URL) {
+async function streamGithubMp3ToWs(ws, mp3Url = MP3_URL) {
   if (!ffmpegPath) {
     console.error("ffmpeg-static binary path missing");
     sendJson(ws, { type: "error", message: "ffmpeg-static binary missing" });
+    return;
+  }
+
+  let audioResp;
+  try {
+    audioResp = await fetch(mp3Url, {
+      headers: { "User-Agent": "esp32-panel-streamer" },
+    });
+  } catch (err) {
+    console.error("Fetch failed:", err.message);
+    sendJson(ws, { type: "error", message: `fetch error: ${err.message}` });
+    return;
+  }
+
+  if (!audioResp.ok || !audioResp.body) {
+    const msg = `HTTP ${audioResp.status} fetching ${mp3Url}`;
+    console.error(msg);
+    sendJson(ws, { type: "error", message: msg });
     return;
   }
 
@@ -30,9 +48,9 @@ function streamGithubMp3ToWs(ws, mp3Url = MP3_URL) {
     ffmpegPath,
     [
       "-loglevel",
-      "error",
+      "warning",
       "-i",
-      mp3Url,
+      "pipe:0",
       "-f",
       "s16le",
       "-ac",
@@ -41,9 +59,10 @@ function streamGithubMp3ToWs(ws, mp3Url = MP3_URL) {
       "16000",
       "pipe:1",
     ],
-    { stdio: ["ignore", "pipe", "pipe"] }
+    { stdio: ["pipe", "pipe", "pipe"] }
   );
 
+  // 1024 bytes = 512 samples = ~32 ms of audio at 16 kHz mono 16-bit
   const CHUNK_SIZE = 1024;
   let pending = Buffer.alloc(0);
   let stderrText = "";
@@ -51,6 +70,37 @@ function streamGithubMp3ToWs(ws, mp3Url = MP3_URL) {
   let ffExited = false;
   let ffExitCode = 0;
   let timer = null;
+
+  ff.stdin.on("error", (err) => {
+    console.error("ffmpeg stdin error:", err.message);
+  });
+
+  (async () => {
+    const reader = audioResp.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (ws.readyState !== ws.OPEN) {
+          ff.kill("SIGKILL");
+          return;
+        }
+        if (!ff.stdin.destroyed && !ff.stdin.writableEnded) {
+          const ok = ff.stdin.write(Buffer.from(value));
+          if (!ok) {
+            await new Promise((resolve) => ff.stdin.once("drain", resolve));
+          }
+        }
+      }
+      if (!ff.stdin.destroyed && !ff.stdin.writableEnded) {
+        ff.stdin.end();
+      }
+    } catch (err) {
+      console.error("Stream read error:", err.message);
+      sendJson(ws, { type: "error", message: `stream read error: ${err.message}` });
+      ff.kill("SIGKILL");
+    }
+  })();
 
   ff.on("error", (err) => {
     console.error("Failed to spawn ffmpeg:", err.message);
@@ -88,7 +138,7 @@ function streamGithubMp3ToWs(ws, mp3Url = MP3_URL) {
       if (ffExitCode !== 0 || totalBytesSent === 0) {
         const reason =
           stderrText.trim() ||
-          `ffmpeg exited with code ${ffExitCode} and sent 0 PCM bytes (check MP3_URL: ${mp3Url})`;
+          `ffmpeg exited with code ${ffExitCode} and sent 0 PCM bytes`;
         console.error("Stream failed:", reason);
         sendJson(ws, { type: "error", message: reason });
       } else {
