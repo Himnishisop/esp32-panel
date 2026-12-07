@@ -1,8 +1,12 @@
+const fs = require("fs");
+const path = require("path");
 const http = require("http");
+const { Readable } = require("stream");
 const { spawn } = require("child_process");
 const { WebSocketServer } = require("ws");
 const ffmpegPath = require("ffmpeg-static");
 
+const LOCAL_MP3_PATH = path.join(__dirname, "Swah.mp3");
 const MP3_URL =
   "https://raw.githubusercontent.com/Himnishsop/esp32-panel/main/Swah.mp3";
 
@@ -19,6 +23,22 @@ function sendJson(ws, obj) {
   }
 }
 
+async function getMp3InputStream(mp3Url) {
+  if (fs.existsSync(LOCAL_MP3_PATH)) {
+    const stat = fs.statSync(LOCAL_MP3_PATH);
+    console.log(`Using local Swah.mp3 (${stat.size} bytes)`);
+    return fs.createReadStream(LOCAL_MP3_PATH);
+  }
+
+  const audioResp = await fetch(mp3Url, {
+    headers: { "User-Agent": "esp32-panel-streamer" },
+  });
+  if (!audioResp.ok || !audioResp.body) {
+    throw new Error(`HTTP ${audioResp.status} fetching ${mp3Url}`);
+  }
+  return Readable.fromWeb(audioResp.body);
+}
+
 async function streamGithubMp3ToWs(ws, mp3Url = MP3_URL) {
   if (!ffmpegPath) {
     console.error("ffmpeg-static binary path missing");
@@ -26,21 +46,12 @@ async function streamGithubMp3ToWs(ws, mp3Url = MP3_URL) {
     return;
   }
 
-  let audioResp;
+  let inputStream;
   try {
-    audioResp = await fetch(mp3Url, {
-      headers: { "User-Agent": "esp32-panel-streamer" },
-    });
+    inputStream = await getMp3InputStream(mp3Url);
   } catch (err) {
-    console.error("Fetch failed:", err.message);
-    sendJson(ws, { type: "error", message: `fetch error: ${err.message}` });
-    return;
-  }
-
-  if (!audioResp.ok || !audioResp.body) {
-    const msg = `HTTP ${audioResp.status} fetching ${mp3Url}`;
-    console.error(msg);
-    sendJson(ws, { type: "error", message: msg });
+    console.error("MP3 input error:", err.message);
+    sendJson(ws, { type: "error", message: err.message });
     return;
   }
 
@@ -75,32 +86,13 @@ async function streamGithubMp3ToWs(ws, mp3Url = MP3_URL) {
     console.error("ffmpeg stdin error:", err.message);
   });
 
-  (async () => {
-    const reader = audioResp.body.getReader();
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (ws.readyState !== ws.OPEN) {
-          ff.kill("SIGKILL");
-          return;
-        }
-        if (!ff.stdin.destroyed && !ff.stdin.writableEnded) {
-          const ok = ff.stdin.write(Buffer.from(value));
-          if (!ok) {
-            await new Promise((resolve) => ff.stdin.once("drain", resolve));
-          }
-        }
-      }
-      if (!ff.stdin.destroyed && !ff.stdin.writableEnded) {
-        ff.stdin.end();
-      }
-    } catch (err) {
-      console.error("Stream read error:", err.message);
-      sendJson(ws, { type: "error", message: `stream read error: ${err.message}` });
-      ff.kill("SIGKILL");
-    }
-  })();
+  inputStream.on("error", (err) => {
+    console.error("Input stream error:", err.message);
+    sendJson(ws, { type: "error", message: `input stream error: ${err.message}` });
+    ff.kill("SIGKILL");
+  });
+
+  inputStream.pipe(ff.stdin);
 
   ff.on("error", (err) => {
     console.error("Failed to spawn ffmpeg:", err.message);
@@ -175,6 +167,7 @@ async function streamGithubMp3ToWs(ws, mp3Url = MP3_URL) {
   ws.on("close", () => {
     clearInterval(finishInterval);
     if (timer) clearTimeout(timer);
+    inputStream.destroy();
     ff.kill("SIGKILL");
   });
 
