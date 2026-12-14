@@ -21,71 +21,117 @@ const upload = multer({
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 if (!GEMINI_API_KEY) {
-  console.warn("WARNING: GEMINI_API_KEY environment variable is not set.");
+  console.error("ERROR: GEMINI_API_KEY is not set in Render Environment Variables.");
 }
 
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 
-function runPyttsx(text, outWavPath) {
-  return new Promise((resolve, reject) => {
-    const scriptPath = path.join(__dirname, "tts.py");
-    const pythonCmd = process.platform === "win32" ? "python" : "python3";
+function extractResponseText(result) {
+  if (!result) return "";
+  if (typeof result.text === "string") return result.text;
+  if (typeof result.text === "function") return result.text();
+  const candidatePart = result?.candidates?.[0]?.content?.parts?.[0]?.text;
+  return typeof candidatePart === "string" ? candidatePart : "";
+}
 
-    execFile(pythonCmd, [scriptPath, outWavPath, text], { timeout: 25000 }, (err, stdout, stderr) => {
+function writeToneWavFallback(outWavPath, durationSec = 0.5, freq = 520) {
+  const sampleRate = 8000;
+  const numSamples = Math.floor(sampleRate * durationSec);
+  const dataSize = numSamples;
+  const buf = Buffer.alloc(44 + dataSize);
+
+  buf.write("RIFF", 0);
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write("WAVE", 8);
+  buf.write("fmt ", 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(1, 22); // Mono
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate, 28);
+  buf.writeUInt16LE(1, 32);
+  buf.writeUInt16LE(8, 34); // 8-bit unsigned WAV
+  buf.write("data", 36);
+  buf.writeUInt32LE(dataSize, 40);
+
+  for (let i = 0; i < numSamples; i++) {
+    const env = Math.sin((Math.PI * i) / numSamples);
+    const val = Math.round(128 + 60 * env * Math.sin((2 * Math.PI * freq * i) / sampleRate));
+    buf.writeUInt8(Math.max(0, Math.min(255, val)), 44 + i);
+  }
+
+  fs.writeFileSync(outWavPath, buf);
+}
+
+function runPyttsx(text, outWavPath) {
+  return new Promise((resolve) => {
+    const scriptPath = path.join(__dirname, "tts.py");
+    if (!fs.existsSync(scriptPath)) {
+      writeToneWavFallback(outWavPath);
+      return resolve(outWavPath);
+    }
+
+    const pythonCmd = process.platform === "win32" ? "python" : "python3";
+    execFile(pythonCmd, [scriptPath, outWavPath, text], { timeout: 20000 }, (err, _stdout, stderr) => {
       if (stderr && stderr.trim()) {
         console.log("TTS stderr:", stderr.trim());
       }
-      if (err) {
-        return reject(err);
+      if (err || !fs.existsSync(outWavPath) || fs.statSync(outWavPath).size < 100) {
+        if (err) console.warn("pyttsx fallback triggered:", err.message);
+        try {
+          writeToneWavFallback(outWavPath);
+        } catch (fbErr) {
+          console.error("Fallback WAV write failed:", fbErr);
+        }
       }
       resolve(outWavPath);
     });
   });
 }
 
-// Health check for Render
-app.get("/", (req, res) => {
+app.get("/", (_req, res) => {
   res.status(200).json({
     status: "ok",
-    service: "esp32-gemini-voice-server",
+    hasApiKey: Boolean(GEMINI_API_KEY),
     endpoints: ["/voice", "/chat"],
   });
 });
 
-// Text-only test endpoint (useful for checking Gemini + pyttsx before ESP32 mic wiring)
 app.post("/chat", async (req, res) => {
+  const tmpWav = path.join(os.tmpdir(), `chat_${Date.now()}.wav`);
   try {
-    const prompt = (req.body && req.body.text) || "Hello from ESP32";
-    const response = await ai.models.generateContent({
+    if (!GEMINI_API_KEY) {
+      return res.status(500).json({ error: "Missing GEMINI_API_KEY on server" });
+    }
+
+    const prompt = (req.body && req.body.text) || "Hello";
+    const geminiResult = await ai.models.generateContent({
       model: "gemini-2.5-flash",
-      contents: `Keep the reply concise (1-2 short sentences) for a voice assistant:\n${prompt}`,
+      contents: `Reply in 1 short plain sentence for speech output: ${prompt}`,
     });
 
-    const replyText = (response.text || "I did not catch that.").trim();
-    const tmpWav = path.join(os.tmpdir(), `reply_${Date.now()}.wav`);
-
+    const replyText = extractResponseText(geminiResult).trim() || "Got it.";
     await runPyttsx(replyText, tmpWav);
 
     res.setHeader("Content-Type", "audio/wav");
-    res.setHeader("X-Transcript", encodeURIComponent(prompt));
-    res.setHeader("X-Reply-Text", encodeURIComponent(replyText));
-
     const stream = fs.createReadStream(tmpWav);
-    stream.on("close", () => {
-      fs.unlink(tmpWav, () => {});
-    });
+    stream.on("close", () => fs.unlink(tmpWav, () => {}));
     stream.pipe(res);
   } catch (err) {
+    fs.unlink(tmpWav, () => {});
     console.error("Error in /chat:", err);
-    res.status(500).json({ error: err.message || "Internal server error" });
+    res.status(500).json({ error: err.message || "Chat error" });
   }
 });
 
-// Main ESP32 mic endpoint: accepts raw/WAV audio via multipart field "audio" OR raw body
 app.post("/voice", upload.single("audio"), async (req, res) => {
-  const tmpWav = path.join(os.tmpdir(), `esp32_tts_${Date.now()}.wav`);
-
+  const tmpWav = path.join(os.tmpdir(), `voice_${Date.now()}.wav`);
   try {
+    if (!GEMINI_API_KEY) {
+      console.error("/voice failed: GEMINI_API_KEY missing");
+      return res.status(500).json({ error: "GEMINI_API_KEY is not configured on Render" });
+    }
+
     let audioBuffer = null;
     let mimeType = "audio/wav";
 
@@ -94,18 +140,14 @@ app.post("/voice", upload.single("audio"), async (req, res) => {
       mimeType = req.file.mimetype || "audio/wav";
     } else if (Buffer.isBuffer(req.body) && req.body.length > 0) {
       audioBuffer = req.body;
-      mimeType = req.headers["content-type"] || "audio/wav";
+      const hdrType = String(req.headers["content-type"] || "");
+      if (hdrType.startsWith("audio/")) mimeType = hdrType.split(";")[0];
     }
 
-    if (!audioBuffer) {
-      return res.status(400).json({
-        error: "No audio received. Send multipart 'audio' file or raw audio body.",
-      });
+    if (!audioBuffer || audioBuffer.length < 44) {
+      return res.status(400).json({ error: "Invalid or empty WAV audio payload" });
     }
 
-    const base64Audio = audioBuffer.toString("base64");
-
-    // Step 1: Speech-to-text + response generation via Gemini API
     const geminiResult = await ai.models.generateContent({
       model: "gemini-2.5-flash",
       contents: [
@@ -114,14 +156,14 @@ app.post("/voice", upload.single("audio"), async (req, res) => {
           parts: [
             {
               inlineData: {
-                mimeType: mimeType,
-                data: base64Audio,
+                mimeType,
+                data: audioBuffer.toString("base64"),
               },
             },
             {
               text:
-                "Transcribe the user's spoken audio accurately, then respond concisely in 1-2 plain sentences suitable for text-to-speech. " +
-                'Return strict JSON only with keys "transcript" and "reply".',
+                "Transcribe the spoken audio and give a short, clear 1-sentence reply suitable for text-to-speech. " +
+                'Respond strictly as JSON: {"transcript":"...","reply":"..."}',
             },
           ],
         },
@@ -132,36 +174,36 @@ app.post("/voice", upload.single("audio"), async (req, res) => {
     });
 
     let transcript = "";
-    let replyText = "Sorry, I could not understand that.";
+    let replyText = "I heard you.";
+    const rawText = extractResponseText(geminiResult).trim();
 
-    const rawText = (geminiResult.text || "").trim();
-    try {
-      const parsed = JSON.parse(rawText);
-      transcript = (parsed.transcript || "").trim();
-      replyText = (parsed.reply || replyText).trim();
-    } catch {
-      replyText = rawText || replyText;
+    if (rawText) {
+      try {
+        const cleaned = rawText.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+        const parsed = JSON.parse(cleaned);
+        transcript = String(parsed.transcript || "").trim();
+        replyText = String(parsed.reply || replyText).trim();
+      } catch {
+        replyText = rawText.slice(0, 180);
+      }
     }
 
-    // Step 2: Convert reply text to speech using pyttsx3
+    console.log("Transcript:", transcript, "| Reply:", replyText);
+
     await runPyttsx(replyText, tmpWav);
 
-    // Step 3: Stream WAV audio back to ESP32
+    const stat = fs.statSync(tmpWav);
     res.setHeader("Content-Type", "audio/wav");
-    res.setHeader("Transfer-Encoding", "chunked");
+    res.setHeader("Content-Length", stat.size);
     res.setHeader("X-Transcript", encodeURIComponent(transcript));
     res.setHeader("X-Reply-Text", encodeURIComponent(replyText));
 
     const readStream = fs.createReadStream(tmpWav);
     readStream.on("error", (streamErr) => {
-      console.error("Stream error:", streamErr);
-      if (!res.headersSent) {
-        res.status(500).end("Audio stream error");
-      }
+      console.error("Audio stream error:", streamErr);
+      if (!res.headersSent) res.status(500).end("Stream error");
     });
-    readStream.on("close", () => {
-      fs.unlink(tmpWav, () => {});
-    });
+    readStream.on("close", () => fs.unlink(tmpWav, () => {}));
     readStream.pipe(res);
   } catch (err) {
     fs.unlink(tmpWav, () => {});
